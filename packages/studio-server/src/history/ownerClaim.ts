@@ -1,0 +1,215 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
+import { basename, join } from "node:path";
+import {
+  cannotHardLink,
+  createStagingDirAsync,
+  replaceFileAtomicallyAsync,
+} from "@hyperframes/core/atomic-file";
+
+type Published = {
+  pid?: "owner" | "evictor";
+  start?: boolean;
+  url?: boolean;
+};
+const retired = new Map<string, Published>();
+const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const missing = (error: unknown) => code(error) === "ENOENT" || code(error) === "ENOTDIR";
+
+async function matches(path: string, token: string) {
+  try {
+    if (!(await fs.lstat(path)).isDirectory()) return false;
+    const handle = await fs.open(
+      join(path, "token"),
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const info = await handle.stat();
+      return (
+        info.isFile() && info.size === token.length && (await handle.readFile("utf8")) === token
+      );
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+}
+
+async function removeEmpty(dir: string) {
+  try {
+    await fs.rmdir(dir);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(code(error) ?? "")) throw error;
+  }
+}
+
+async function publish(source: string, file: string) {
+  try {
+    await fs.link(source, file).catch((error: unknown) => {
+      if (!cannotHardLink(error)) throw error;
+      return fs.copyFile(source, file, constants.COPYFILE_EXCL);
+    });
+    return true;
+  } catch (error) {
+    if (code(error) === "EEXIST") return false;
+    throw error;
+  }
+}
+
+// The destination exists only in the folder that won this token.
+async function withdraw(path: string, file: string) {
+  try {
+    if ((await fs.lstat(file)).isDirectory())
+      throw Object.assign(new Error("EISDIR: " + file), { code: "EISDIR" });
+    await fs.rename(file, join(path, basename(file)));
+    return true;
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return false;
+  }
+}
+
+type Owner = {
+  start: string | null;
+  dead: (file: string, pid: number) => Promise<boolean>;
+  file: string;
+  urlFile: string;
+  pid: (file: string) => Promise<number | null>;
+};
+
+async function discard(released: string, token: string) {
+  if (!(await matches(released, token))) return;
+  for (const entry of await fs.readdir(released))
+    await fs.rm(join(released, entry), { force: true });
+  await fs.rmdir(released);
+}
+
+// Inspect the record through this token so a transient replacement cannot supply the PID.
+async function releasePid(path: string, file: string, owner: Owner) {
+  const pid = await owner.pid(file);
+  if (pid === process.pid) return pid;
+  if (Number.isNaN(pid)) return null;
+  if (pid === null && (await publish(join(path, "pid"), file))) return process.pid;
+  const check = join(path, randomUUID());
+  if (!(await publish(file, check))) return null;
+  return owner.pid(check);
+}
+
+async function releaseRecords(path: string, owner: Owner, published: Published) {
+  if (!published.pid) return true;
+  const file = published.pid === "owner" ? owner.file : owner.file + ".evict";
+  const pid = await releasePid(path, file, owner);
+  if (pid !== process.pid) return pid !== null;
+  if (published.url) await withdraw(path, owner.urlFile);
+  if (published.start) await withdraw(path, file + ".start");
+  const removed = await withdraw(path, file);
+  if (removed) published.pid = undefined;
+  return removed;
+}
+
+function holder(dir: string, token: string, owner: Owner, published: Published = {}) {
+  const path = join(dir, token);
+  const owns = () => matches(path, token);
+  return {
+    owns,
+    start: owner.start,
+    async record(file: string, value?: string) {
+      if (value === undefined) return withdraw(path, file);
+      const draft = join(path, basename(file));
+      await replaceFileAtomicallyAsync(draft, value, undefined, undefined, { durable: false });
+      await fs.rename(draft, file);
+      if (file === owner.urlFile) published.url = true;
+      else published.start = true;
+    },
+    async publish(evicting = false) {
+      const suffix = evicting ? ".evict" : "";
+      if (!(await publish(join(path, "pid"), owner.file + suffix))) return false;
+      published.pid = evicting ? "evictor" : "owner";
+      return true;
+    },
+    async close() {
+      retired.delete(token);
+      let finished = false;
+      try {
+        if (!(await owns())) return;
+        if (!(await releaseRecords(path, owner, published))) return;
+        const released = dir + "-" + token + ".released";
+        await fs.rename(path, released);
+        finished = true;
+        await discard(released, token);
+        await removeEmpty(dir);
+      } catch (error) {
+        if (!missing(error)) throw error;
+      } finally {
+        if (!finished) retired.set(token, published);
+      }
+    },
+  };
+}
+
+export type OwnerClaim = ReturnType<typeof holder>;
+
+async function current(dir: string) {
+  try {
+    if (!(await fs.lstat(dir)).isDirectory()) throw new Error("Expected a history claim directory");
+    return await fs.readdir(dir);
+  } catch (error) {
+    if (code(error) === "ENOENT") return;
+    throw error;
+  }
+}
+
+async function readClaim(dir: string) {
+  const entries = await current(dir);
+  if (!entries) return;
+  const [name] = entries;
+  if (!name) {
+    await removeEmpty(dir);
+    return;
+  }
+  if (entries.length !== 1 || !/^\d+-[\da-f-]{36}$/.test(name)) return null;
+  return name;
+}
+
+async function existingOwner(dir: string, owner: Owner) {
+  const name = await readClaim(dir);
+  if (name === undefined) return;
+  if (name === null) return NaN;
+  const pid = Number(name.split("-")[0]);
+  if (retired.has(name)) {
+    await holder(dir, name, owner, retired.get(name)).close();
+    const remaining = await readClaim(dir);
+    return remaining === undefined ? undefined : Number(remaining?.split("-")[0]);
+  }
+  if (!(await owner.dead(join(dir, name, "token"), pid))) return pid;
+  await holder(dir, name, owner).close();
+}
+
+export async function reserve(home: string, owner: Owner): Promise<OwnerClaim | number> {
+  const dir = join(home, "owner.claim");
+  const draft = await createStagingDirAsync(home, `owner.pid-${process.pid}-`);
+  const token = process.pid + "-" + randomUUID();
+  const path = join(draft, token);
+  let published = false;
+  try {
+    await fs.mkdir(path);
+    await fs.writeFile(join(path, "token"), token, { flag: "wx" });
+    await fs.writeFile(join(path, "pid"), String(process.pid), { flag: "wx" });
+    if (owner.start) await fs.writeFile(join(path, "token.start"), owner.start, { flag: "wx" });
+    const busy = await existingOwner(dir, owner);
+    if (busy !== undefined) return busy;
+    try {
+      await fs.rename(draft, dir);
+    } catch (error) {
+      if (code(error) === "ENOTEMPTY" || code(error) === "EEXIST") return NaN;
+      throw error;
+    }
+    published = true;
+    return holder(dir, token, owner);
+  } finally {
+    if (!published) await fs.rm(draft, { force: true, recursive: true });
+  }
+}

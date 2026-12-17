@@ -1,11 +1,11 @@
+import { reserve, type OwnerClaim } from "./ownerClaim.js";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { cannotHardLink, replaceFileAtomicallyAsync } from "@hyperframes/core/atomic-file";
+import { replaceFileAtomicallyAsync } from "@hyperframes/core/atomic-file";
 
 const run = promisify(execFile);
 
@@ -89,11 +89,6 @@ export async function replaceOwnFile(path: string, content: string): Promise<voi
   await replaceFileAtomicallyAsync(path, content, undefined, undefined, { durable: false });
 }
 
-async function recordStart(file: string): Promise<void> {
-  const start = await processStart(process.pid);
-  if (start) await replaceOwnFile(`${file}.start`, `${process.pid}\n${start}`);
-}
-
 /** Whether `pid` still runs the process that took `file`: its recorded start matches, else the lock postdates boot. */
 async function holdsLock(file: string, pid: number): Promise<boolean> {
   if (!alive(pid)) return false;
@@ -136,85 +131,25 @@ async function deadHolder(file: string, pid: number): Promise<boolean> {
   return !(await holdsLock(file, pid)) && !(await beingTaken(file));
 }
 
-/** Takes `file` if nobody holds it: linked in whole, or created in place where links fail. */
-async function claim(file: string): Promise<boolean> {
-  const draft = `${file}-${process.pid}-${randomUUID()}.tmp`;
-  await writeFile(draft, String(process.pid));
-  try {
-    try {
-      await link(draft, file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-      if (!cannotHardLink(error)) throw error;
-      return createExclusively(file);
-    }
-    return await recordOwnership(file);
-  } finally {
-    await rm(draft, { force: true });
-  }
-}
-
-async function createExclusively(file: string): Promise<boolean> {
-  try {
-    await writeFile(file, String(process.pid), { flag: "wx" });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return false;
-  }
-  return recordOwnership(file);
-}
-
-async function recordOwnership(file: string): Promise<true> {
-  try {
-    await recordStart(file);
-    return true;
-  } catch (error) {
-    await releaseOwn(file);
-    throw error;
-  }
-}
-
-/** Removes `file` only while it names this process, so a release never takes a later owner's lock. */
-async function releaseOwn(file: string): Promise<void> {
-  if ((await ownerOf(file)) !== process.pid) return;
-  await rm(`${file}.start`, { force: true });
-  await rm(file, { force: true });
-}
-
 /**
  * Removes a dead owner's lock under an evict lock, re-reading the owner so a live owner's lock survives. False only
  * while a live evictor holds it. ponytail: a crashed evictor's lock is cleared unguarded; a race may give two owners.
  */
-async function evictDeadOwner(file: string): Promise<boolean> {
+async function evictDeadOwner(file: string, reservation: OwnerClaim): Promise<boolean> {
   const evictor = `${file}.evict`;
-  if (!(await claim(evictor))) {
+  if (!(await reservation.publish(true))) {
     const holder = await ownerOf(evictor);
     if (holder === null || !(await deadHolder(evictor, holder))) return false;
-    await rm(evictor, { force: true });
+    await reservation.record(evictor);
     return true;
   }
-  try {
-    const pid = await ownerOf(file);
-    if (pid !== null && (await deadHolder(file, pid))) {
-      await rm(`${file}.start`, { force: true });
-      await rm(file, { force: true });
-    }
-    return true;
-  } finally {
-    await releaseOwn(evictor);
+  if (reservation.start) await reservation.record(evictor + ".start", reservation.start);
+  const pid = await ownerOf(file);
+  if (pid !== null && (await deadHolder(file, pid))) {
+    await reservation.record(file + ".start");
+    await reservation.record(file);
   }
-}
-
-/** The owner's url sits beside owner.pid, so readers of owner.pid from older versions see no change. */
-async function advertise(urlFile: string, url: string | undefined): Promise<void> {
-  if (!url) return rm(urlFile, { force: true });
-  await replaceFileAtomicallyAsync(
-    urlFile,
-    JSON.stringify({ pid: process.pid, url }),
-    undefined,
-    undefined,
-    { durable: false },
-  );
+  return true;
 }
 
 /** The url `pid` advertised, only while `pid` is alive and still holds `file`. */
@@ -233,21 +168,16 @@ async function servedBy(file: string, urlFile: string, pid: number): Promise<str
 
 type Attempt = "claimed" | "retry" | "wait";
 
-async function claimOrBusy(file: string, urlFile: string): Promise<boolean> {
-  try {
-    return await claim(file);
-  } catch (error) {
-    const pid = mayOnlyRead(error) ? await ownerOf(file) : null;
-    if (pid === null || (await deadHolder(file, pid))) throw error;
-    throw new HistoryBusyError(pid, await servedBy(file, urlFile, pid));
-  }
-}
-
-async function attemptClaim(file: string, urlFile: string, deadline: number): Promise<Attempt> {
-  if (await claimOrBusy(file, urlFile)) return "claimed";
+async function attemptClaim(
+  claim: OwnerClaim,
+  file: string,
+  urlFile: string,
+  deadline: number,
+): Promise<Attempt> {
+  if (await claim.publish()) return "claimed";
   const pid = await ownerOf(file);
   if (pid === null) return "retry";
-  if ((await deadHolder(file, pid)) && (await evictDeadOwner(file))) return "retry";
+  if ((await deadHolder(file, pid)) && (await evictDeadOwner(file, claim))) return "retry";
   if (Date.now() >= deadline) throw new HistoryBusyError(pid, await servedBy(file, urlFile, pid));
   return "wait";
 }
@@ -266,28 +196,65 @@ export async function takeHistoryOwnership(
   const deadline = Date.now() + waitMs;
   await mkdir(home, { recursive: true });
   for (;;) {
-    let next: Attempt = "wait";
+    let next: Attempt | (() => Promise<void>) = "wait";
     try {
-      next = await attemptClaim(file, urlFile, deadline);
+      next = await reserveOrBusy(home, file, urlFile, deadline, url);
+      if (typeof next === "function") return next;
     } catch (error) {
       if (!busyOnWindows(error) || Date.now() >= deadline) throw error;
     }
-    if (next === "claimed") break;
     if (next === "wait") await new Promise((settle) => setTimeout(settle, 50));
   }
+}
+
+async function reserveOrBusy(
+  home: string,
+  file: string,
+  urlFile: string,
+  deadline: number,
+  url?: string,
+): Promise<Attempt | (() => Promise<void>)> {
   try {
-    await advertise(urlFile, url);
+    const time = await processStart(process.pid);
+    const start = time && `${process.pid}\n${time}`;
+    const claim = await reserve(home, { file, urlFile, pid: ownerOf, start, dead: deadHolder });
+    if (typeof claim !== "number") return await takeReserved(claim, file, urlFile, deadline, url);
+    if (Date.now() >= deadline)
+      throw new HistoryBusyError(claim, await servedBy(file, urlFile, claim));
+    return "wait";
   } catch (error) {
-    await releaseOwn(file);
+    if (mayOnlyRead(error)) {
+      const pid = await ownerOf(file);
+      if (pid !== null && !(await deadHolder(file, pid)))
+        throw new HistoryBusyError(pid, await servedBy(file, urlFile, pid));
+    }
     throw error;
   }
-  const release = async () => {
-    if (await servedBy(file, urlFile, process.pid)) await rm(urlFile, { force: true });
-    await releaseOwn(file);
-  };
+}
+
+async function takeReserved(
+  claim: OwnerClaim,
+  file: string,
+  urlFile: string,
+  deadline: number,
+  url: string | undefined,
+): Promise<Attempt | (() => Promise<void>)> {
+  let held = false;
+  try {
+    const next = await attemptClaim(claim, file, urlFile, deadline);
+    if (next !== "claimed") return next;
+    if (claim.start) await claim.record(file + ".start", claim.start);
+    if ((await ownerOf(file)) !== process.pid || !(await claim.owns()))
+      throw new HistoryBusyError(process.pid);
+    await claim.record(urlFile, url ? JSON.stringify({ pid: process.pid, url }) : undefined);
+    if (!(await claim.owns())) throw new HistoryBusyError(process.pid);
+    held = true;
+  } finally {
+    if (!held) await claim.close();
+  }
   let released: Promise<void> | undefined;
   return () =>
-    (released ??= release().catch((error: unknown) => {
+    (released ??= claim.close().catch((error: unknown) => {
       released = undefined;
       throw error;
     }));
