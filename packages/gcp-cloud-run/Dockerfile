@@ -169,6 +169,8 @@ COPY packages/core/ packages/core/
 COPY packages/parsers/ packages/parsers/
 COPY packages/engine/ packages/engine/
 COPY packages/aws-lambda/scripts/probe-beginframe.ts packages/aws-lambda/scripts/probe-beginframe.ts
+# Core's entry imports files its build generates; make them as the runtime stage's core build does.
+RUN node packages/core/scripts/build-prereqs.mjs
 RUN bun -e 'import { buildChromeArgs } from "./packages/engine/src/services/browserManager.ts"; await Bun.write("/tmp/hf-gcp-chrome-args.json", JSON.stringify(buildChromeArgs({ width: 800, height: 600, captureMode: "beginframe", platform: "linux" }, { browserGpuMode: "software" })))' \
     && bun packages/aws-lambda/scripts/probe-beginframe.ts \
       --executable-path /opt/chrome/chrome-headless-shell \
@@ -188,7 +190,8 @@ RUN bun packages/aws-lambda/scripts/probe-webgpu-adapter.ts \
 FROM beginframe-contract AS runtime
 
 # Copy source for the packages the render path needs, plus the shared post-emit
-# import rewrite their builds run.
+# import rewrite their builds run. Dockerfile.dockerignore must admit each source:
+# CI builds only the stage above, so it won't catch one the allowlist leaves out.
 COPY scripts/rewrite-relative-import-extensions.mjs scripts/rewrite-relative-import-extensions.mjs
 COPY packages/core/ packages/core/
 COPY packages/engine/ packages/engine/
